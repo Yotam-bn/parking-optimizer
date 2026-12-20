@@ -4,14 +4,15 @@ using Autodesk.AutoCAD.EditorInput;
 using Autodesk.AutoCAD.Geometry;
 using Autodesk.AutoCAD.Runtime;
 using ParkingOptimizer.Core.Geometry;
+using ParkingOptimizer.Core.Layout;
 using ParkingOptimizer.Core.Standards;
 
 namespace ParkingOptimizer.Plugin;
 
 /// <summary>
-/// Stage 1 command: selects the boundary, reads the service level and
-/// stall width, and reports the applied design parameters. The layout
-/// engine is ported from PKMAX.lsp in the following stages.
+/// PK_OPT - stage 2a: perpendicular stall rows inside the boundary.
+/// Obstacles, openings, cross aisles and connectivity follow in the
+/// next stages.
 ///
 /// The boundary may be an open or a closed LWPOLYLINE. An open
 /// polyline is closed internally between its first and last vertex;
@@ -19,6 +20,9 @@ namespace ParkingOptimizer.Plugin;
 /// </summary>
 public sealed class ParkingCommands
 {
+    private const string StallLayer = "PK_STALL";
+    private const string AisleLayer = "PK_AISLE";
+
     [CommandMethod("PK_OPT")]
     public void OptimizeParking()
     {
@@ -59,6 +63,13 @@ public sealed class ParkingCommands
             return;
         }
 
+        IReadOnlyList<double>? angles = PromptRowDirection(editor, boundary);
+
+        if (angles is null)
+        {
+            return;
+        }
+
         ParkingParameters parameters = ParkingParameters.Create(level.Value, stallWidth.Value, traffic.Value);
         BoundingBox bounds = boundary.Bounds;
 
@@ -78,7 +89,103 @@ public sealed class ParkingCommands
         editor.WriteMessage($"\nMain axis width: {parameters.MainAxisWidth:0.00} m (+{ParkingParameters.MainAxisWallClearance:0.00} per side along a wall)");
         editor.WriteMessage($"\nMinimum inner radius: {ParkingParameters.MinimumInnerRadius:0.00} m");
         editor.WriteMessage("\n===== End Applied Parking Parameters =====");
-        editor.WriteMessage("\nStage 1: parameters only. Stall layout is added in stage 2.\n");
+
+        editor.WriteMessage("\n===== Row Layout (stage 2a) =====");
+        System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
+        RowLayoutResult? best = null;
+
+        foreach (double angle in angles)
+        {
+            RowLayoutResult result = RowLayoutEngine.Run(boundary, parameters, angle);
+            editor.WriteMessage($"\nAngle {angle * 180.0 / Math.PI:0.00} deg -> {result.StallCount} stalls");
+
+            if (best is null || result.StallCount > best.StallCount)
+            {
+                best = result;
+            }
+        }
+
+        watch.Stop();
+
+        if (best is null || best.StallCount == 0)
+        {
+            editor.WriteMessage("\nNo stall row fits inside the boundary.");
+            editor.WriteMessage("\n===== End Row Layout =====\n");
+            return;
+        }
+
+        Draw(document, best);
+
+        editor.WriteMessage($"\nBest angle: {best.Angle * 180.0 / Math.PI:0.00} deg");
+        editor.WriteMessage($"\nStalls: {best.StallCount}");
+        editor.WriteMessage($"\nAisles: {best.Aisles.Count}");
+        editor.WriteMessage($"\nTime: {watch.Elapsed.TotalSeconds:0.00} s");
+        editor.WriteMessage($"\nLayers: {StallLayer}, {AisleLayer}");
+        editor.WriteMessage("\nNote: aisles are not yet connected to each other or to openings (stage 3).");
+        editor.WriteMessage("\n===== End Row Layout =====\n");
+    }
+
+    private static void Draw(Document document, RowLayoutResult layout)
+    {
+        Database database = document.Database;
+
+        using DocumentLock documentLock = document.LockDocument();
+        using Transaction transaction = database.TransactionManager.StartTransaction();
+
+        EnsureLayer(transaction, database, StallLayer, 3);
+        EnsureLayer(transaction, database, AisleLayer, 9);
+
+        BlockTableRecord space = (BlockTableRecord)transaction.GetObject(database.CurrentSpaceId, OpenMode.ForWrite);
+
+        foreach (LayoutRect rect in layout.Aisles)
+        {
+            AddRectangle(transaction, space, rect, AisleLayer);
+        }
+
+        foreach (LayoutRect rect in layout.Stalls)
+        {
+            AddRectangle(transaction, space, rect, StallLayer);
+        }
+
+        transaction.Commit();
+    }
+
+    private static void EnsureLayer(Transaction transaction, Database database, string name, short colorIndex)
+    {
+        LayerTable layers = (LayerTable)transaction.GetObject(database.LayerTableId, OpenMode.ForRead);
+
+        if (layers.Has(name))
+        {
+            return;
+        }
+
+        layers.UpgradeOpen();
+
+        LayerTableRecord layer = new LayerTableRecord
+        {
+            Name = name,
+            Color = Autodesk.AutoCAD.Colors.Color.FromColorIndex(Autodesk.AutoCAD.Colors.ColorMethod.ByAci, colorIndex)
+        };
+
+        layers.Add(layer);
+        transaction.AddNewlyCreatedDBObject(layer, true);
+    }
+
+    private static void AddRectangle(Transaction transaction, BlockTableRecord space, LayoutRect rect, string layer)
+    {
+        Polyline polyline = new Polyline(4);
+        int index = 0;
+
+        foreach (Vec2 corner in rect.Corners)
+        {
+            polyline.AddVertexAt(index++, new Point2d(corner.X, corner.Y), 0.0, 0.0, 0.0);
+        }
+
+        polyline.Closed = true;
+        polyline.Layer = layer;
+
+        space.AppendEntity(polyline);
+        transaction.AddNewlyCreatedDBObject(polyline, true);
     }
 
     private static Polygon2? SelectBoundary(Document document)
@@ -234,5 +341,62 @@ public sealed class ParkingCommands
         }
 
         return result.StringResult == "OneWay" ? TrafficMode.OneWay : TrafficMode.TwoWay;
+    }
+
+    /// <summary>
+    /// Auto: dominant edge directions and their perpendiculars.
+    /// Manual: two picked points (WCS), independent of ANGBASE/ANGDIR.
+    /// </summary>
+    private static IReadOnlyList<double>? PromptRowDirection(Editor editor, Polygon2 boundary)
+    {
+        PromptKeywordOptions options = new PromptKeywordOptions("\nRow direction [Auto/Manual]", "Auto Manual")
+        {
+            AllowNone = true
+        };
+        options.Keywords.Default = "Auto";
+
+        PromptResult result = editor.GetKeywords(options);
+
+        if (result.Status != PromptStatus.OK)
+        {
+            return null;
+        }
+
+        if (result.StringResult != "Manual")
+        {
+            return RowLayoutEngine.CandidateAngles(boundary);
+        }
+
+        PromptPointResult first = editor.GetPoint("\nRow direction - first point: ");
+
+        if (first.Status != PromptStatus.OK)
+        {
+            return null;
+        }
+
+        PromptPointOptions secondOptions = new PromptPointOptions("\nRow direction - second point: ")
+        {
+            UseBasePoint = true,
+            BasePoint = first.Value
+        };
+
+        PromptPointResult second = editor.GetPoint(secondOptions);
+
+        if (second.Status != PromptStatus.OK)
+        {
+            return null;
+        }
+
+        Matrix3d ucs = editor.CurrentUserCoordinateSystem;
+        Point3d a = first.Value.TransformBy(ucs);
+        Point3d b = second.Value.TransformBy(ucs);
+
+        if (a.DistanceTo(b) < 1e-6)
+        {
+            editor.WriteMessage("\nThe two points coincide - using Auto.");
+            return RowLayoutEngine.CandidateAngles(boundary);
+        }
+
+        return [Math.Atan2(b.Y - a.Y, b.X - a.X)];
     }
 }
