@@ -12,6 +12,10 @@ namespace ParkingOptimizer.Plugin;
 /// Stage 1 command: selects the boundary, reads the service level and
 /// stall width, and reports the applied design parameters. The layout
 /// engine is ported from PKMAX.lsp in the following stages.
+///
+/// The boundary may be an open or a closed LWPOLYLINE. An open
+/// polyline is closed internally between its first and last vertex;
+/// the drawing is not modified.
 /// </summary>
 public sealed class ParkingCommands
 {
@@ -73,15 +77,16 @@ public sealed class ParkingCommands
         editor.WriteMessage($"\nParallel stall: {ParkingParameters.ParallelStallLength:0.00} x {parameters.ParallelStallWidth:0.00} m, aisle {parameters.ParallelAisleWidth:0.00} m");
         editor.WriteMessage($"\nMain axis width: {parameters.MainAxisWidth:0.00} m (+{ParkingParameters.MainAxisWallClearance:0.00} per side along a wall)");
         editor.WriteMessage($"\nMinimum inner radius: {ParkingParameters.MinimumInnerRadius:0.00} m");
-        editor.WriteMessage("\n===== End Applied Parking Parameters =====\n");
+        editor.WriteMessage("\n===== End Applied Parking Parameters =====");
+        editor.WriteMessage("\nStage 1: parameters only. Stall layout is added in stage 2.\n");
     }
 
     private static Polygon2? SelectBoundary(Document document)
     {
         Editor editor = document.Editor;
 
-        PromptEntityOptions options = new PromptEntityOptions("\nSelect the parking boundary polyline: ");
-        options.SetRejectMessage("\nOnly a closed LWPOLYLINE is accepted.");
+        PromptEntityOptions options = new PromptEntityOptions("\nSelect the parking boundary polyline (open or closed): ");
+        options.SetRejectMessage("\nOnly an LWPOLYLINE is accepted.");
         options.AddAllowedClass(typeof(Polyline), true);
 
         while (true)
@@ -93,30 +98,40 @@ public sealed class ParkingCommands
                 return null;
             }
 
-            using Transaction transaction = document.Database.TransactionManager.StartTransaction();
-            Polyline polyline = (Polyline)transaction.GetObject(result.ObjectId, OpenMode.ForRead);
+            List<Vec2> vertices;
+            bool closed;
 
-            if (!polyline.Closed)
+            using (Transaction transaction = document.Database.TransactionManager.StartTransaction())
             {
-                editor.WriteMessage("\nThe polyline is not closed. Select a closed boundary.");
-                continue;
+                Polyline polyline = (Polyline)transaction.GetObject(result.ObjectId, OpenMode.ForRead);
+
+                if (HasArcSegments(polyline))
+                {
+                    transaction.Commit();
+                    editor.WriteMessage("\nArc segments are not supported yet. Select a boundary with straight segments.");
+                    continue;
+                }
+
+                closed = polyline.Closed;
+                vertices = new List<Vec2>(polyline.NumberOfVertices);
+
+                for (int i = 0; i < polyline.NumberOfVertices; i++)
+                {
+                    Point2d point = polyline.GetPoint2dAt(i);
+                    vertices.Add(new Vec2(point.X, point.Y));
+                }
+
+                transaction.Commit();
             }
 
-            if (HasArcSegments(polyline))
+            if (!closed && vertices.Count >= 2)
             {
-                editor.WriteMessage("\nArc segments are not supported yet. Select a boundary with straight segments.");
-                continue;
+                double gap = Vec2.Distance(vertices[0], vertices[^1]);
+
+                editor.WriteMessage(gap > 1e-6
+                    ? $"\nOpen polyline: closed internally between its endpoints (gap {gap:0.00} m). The drawing is not changed."
+                    : "\nOpen polyline with coincident endpoints: treated as closed.");
             }
-
-            List<Vec2> vertices = new List<Vec2>(polyline.NumberOfVertices);
-
-            for (int i = 0; i < polyline.NumberOfVertices; i++)
-            {
-                Point2d point = polyline.GetPoint2dAt(i);
-                vertices.Add(new Vec2(point.X, point.Y));
-            }
-
-            transaction.Commit();
 
             try
             {
@@ -129,9 +144,15 @@ public sealed class ParkingCommands
         }
     }
 
+    /// <summary>
+    /// Checks for arc segments. On an open polyline the bulge of the
+    /// last vertex has no segment and is ignored.
+    /// </summary>
     private static bool HasArcSegments(Polyline polyline)
     {
-        for (int i = 0; i < polyline.NumberOfVertices; i++)
+        int segmentCount = polyline.Closed ? polyline.NumberOfVertices : polyline.NumberOfVertices - 1;
+
+        for (int i = 0; i < segmentCount; i++)
         {
             if (Math.Abs(polyline.GetBulgeAt(i)) > 1e-9)
             {
