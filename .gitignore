@@ -1,0 +1,9 @@
+bin/
+obj/
+.vs/
+.vscode/
+*.user
+*.suo
+TestResults/
+bundle/ParkingOptimizer.bundle/Contents/Windows/*.dll
+*.zip

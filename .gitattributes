@@ -1,0 +1,4 @@
+* text=auto eol=crlf
+*.lsp text eol=crlf
+*.dll binary
+*.png binary
