@@ -56,26 +56,7 @@ public sealed class Polygon2
         }
     }
 
-    public BoundingBox Bounds
-    {
-        get
-        {
-            double minX = double.MaxValue;
-            double minY = double.MaxValue;
-            double maxX = double.MinValue;
-            double maxY = double.MinValue;
-
-            foreach (Vec2 v in Vertices)
-            {
-                minX = Math.Min(minX, v.X);
-                minY = Math.Min(minY, v.Y);
-                maxX = Math.Max(maxX, v.X);
-                maxY = Math.Max(maxY, v.Y);
-            }
-
-            return new BoundingBox(minX, minY, maxX, maxY);
-        }
-    }
+    public BoundingBox Bounds => BoundingBox.Of(Vertices);
 
     /// <summary>
     /// Horizontal cross section at <paramref name="y"/>: the sorted
@@ -110,5 +91,78 @@ public sealed class Polygon2
         }
 
         return result;
+    }
+
+    /// <summary>Even-odd point in polygon test.</summary>
+    public bool Contains(Vec2 point)
+    {
+        bool inside = false;
+        int count = Vertices.Count;
+
+        for (int i = 0, j = count - 1; i < count; j = i++)
+        {
+            Vec2 a = Vertices[i];
+            Vec2 b = Vertices[j];
+
+            if ((a.Y > point.Y) != (b.Y > point.Y)
+                && point.X < (b.X - a.X) * (point.Y - a.Y) / (b.Y - a.Y) + a.X)
+            {
+                inside = !inside;
+            }
+        }
+
+        return inside;
+    }
+
+    /// <summary>Closest point on the boundary, the edge it lies on and its distance.</summary>
+    public (Vec2 Point, int Edge, double Distance) ClosestPoint(Vec2 point)
+    {
+        Vec2 best = Vertices[0];
+        int bestEdge = 0;
+        double bestDistance = double.MaxValue;
+        int count = Vertices.Count;
+
+        for (int i = 0; i < count; i++)
+        {
+            Vec2 a = Vertices[i];
+            Vec2 b = Vertices[(i + 1) % count];
+            double dx = b.X - a.X;
+            double dy = b.Y - a.Y;
+            double lengthSquared = dx * dx + dy * dy;
+            double t = lengthSquared > 0.0 ? ((point.X - a.X) * dx + (point.Y - a.Y) * dy) / lengthSquared : 0.0;
+            t = Math.Clamp(t, 0.0, 1.0);
+            Vec2 candidate = new Vec2(a.X + t * dx, a.Y + t * dy);
+            double distance = Vec2.Distance(candidate, point);
+
+            if (distance < bestDistance)
+            {
+                best = candidate;
+                bestEdge = i;
+                bestDistance = distance;
+            }
+        }
+
+        return (best, bestEdge, bestDistance);
+    }
+
+    /// <summary>Unit normal of an edge pointing into the polygon.</summary>
+    public Vec2 InwardNormal(int edge, Vec2 onEdge)
+    {
+        int count = Vertices.Count;
+        Vec2 a = Vertices[((edge % count) + count) % count];
+        Vec2 b = Vertices[(edge + 1) % count];
+        double length = Vec2.Distance(a, b);
+
+        if (length <= 0.0)
+        {
+            return new Vec2(0.0, 1.0);
+        }
+
+        double tx = (b.X - a.X) / length;
+        double ty = (b.Y - a.Y) / length;
+        Vec2 normal = new Vec2(-ty, tx);
+        Vec2 probe = new Vec2(onEdge.X + 0.5 * normal.X, onEdge.Y + 0.5 * normal.Y);
+
+        return Contains(probe) ? normal : new Vec2(ty, -tx);
     }
 }

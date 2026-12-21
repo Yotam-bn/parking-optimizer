@@ -10,21 +10,24 @@ using ParkingOptimizer.Core.Standards;
 namespace ParkingOptimizer.Plugin;
 
 /// <summary>
-/// PK_OPT - stage 2b: perpendicular stall rows inside the boundary with
-/// optimized stall and aisle widths. The stall width is not an input:
-/// every aisle option of Table 3 is tested per module and every row
-/// takes the widest stall that keeps its stall count.
-/// Obstacles, openings, cross aisles and connectivity follow in the
-/// next stages.
+/// PK_OPT - port of PKMAX v1.5 stages A-C:
+/// boundary, obstacle layers (cores / MAMAD / columns), openings placed
+/// with a circle that snaps to the boundary (two-way / entrance only /
+/// exit only), service level and row direction. Traffic is derived
+/// from the openings. Stall and aisle widths are optimized; cross
+/// aisles and access aisles build one connected network.
 ///
-/// The boundary may be an open or a closed LWPOLYLINE. An open
-/// polyline is closed internally between its first and last vertex;
-/// the drawing is not modified.
+/// Not yet ported from PKMAX: MAMAD wall trimming, S-maneuver aisles,
+/// side fill / row shift / dead-end removal, R3.0 fillets on the
+/// aisle outline and width dimensions.
 /// </summary>
 public sealed class ParkingCommands
 {
     private const string StallLayer = "PK_STALL";
+    private const string ParallelLayer = "PK_PARALLEL";
+    private const string TaperLayer = "PK_TAPER";
     private const string AisleLayer = "PK_AISLE";
+    private const string InfoLayer = "PK_INFO";
 
     [CommandMethod("PK_OPT")]
     public void OptimizeParking()
@@ -37,9 +40,45 @@ public sealed class ParkingCommands
         }
 
         Editor editor = document.Editor;
-        Polygon2? boundary = SelectBoundary(document);
+        Database database = document.Database;
 
-        if (boundary is null)
+        (Polygon2 Polygon, ObjectId Id)? selected = SelectBoundary(document);
+
+        if (selected is null)
+        {
+            return;
+        }
+
+        Polygon2 boundary = selected.Value.Polygon;
+        BoundingBox bounds = boundary.Bounds;
+
+        List<Obstacle> obstacles = new List<Obstacle>();
+
+        foreach ((string prompt, ObstacleKind kind) in new[]
+                 {
+                     ("\nSelect an object on the CORES layer <none>: ", ObstacleKind.Core),
+                     ("\nSelect an object on the MAMAD layer <none>: ", ObstacleKind.Mamad),
+                     ("\nSelect an object on the COLUMNS layer <none>: ", ObstacleKind.Column)
+                 })
+        {
+            (bool ok, string? layer) = PickLayer(document, prompt);
+
+            if (!ok)
+            {
+                return;
+            }
+
+            if (layer is not null)
+            {
+                List<Obstacle> found = ObstacleCollector.Collect(editor, database, layer, kind, bounds);
+                editor.WriteMessage($"\n  {kind}: {found.Count} outlines on layer {layer}");
+                obstacles.AddRange(found);
+            }
+        }
+
+        List<Opening>? openings = PromptOpenings(document, boundary);
+
+        if (openings is null)
         {
             return;
         }
@@ -51,13 +90,6 @@ public sealed class ParkingCommands
             return;
         }
 
-        TrafficMode? traffic = PromptTrafficMode(editor);
-
-        if (traffic is null)
-        {
-            return;
-        }
-
         IReadOnlyList<double>? angles = PromptRowDirection(editor, boundary);
 
         if (angles is null)
@@ -65,83 +97,66 @@ public sealed class ParkingCommands
             return;
         }
 
-        // General parameters (columns, parallel stalls, main axis) do not
-        // depend on the perpendicular stall width.
-        ParkingParameters parameters = ParkingParameters.Create(
-            level.Value,
-            AisleWidthTable.MinimumStallWidth(level.Value),
-            traffic.Value);
-        IReadOnlyList<AisleOption> aisleOptions = AisleOptions.Create(level.Value, traffic.Value);
-        BoundingBox bounds = boundary.Bounds;
+        object insUnits = Application.GetSystemVariable("INSUNITS");
 
-        editor.WriteMessage("\n===== Parking Boundary =====");
-        editor.WriteMessage($"\nVertices: {boundary.Vertices.Count}");
-        editor.WriteMessage($"\nArea: {boundary.Area:0.00} m2");
-        editor.WriteMessage($"\nBounding box: {bounds.Width:0.00} x {bounds.Height:0.00} m");
-        editor.WriteMessage("\n===== Applied Parking Parameters =====");
-        editor.WriteMessage($"\nService level: {parameters.Level}");
-        editor.WriteMessage($"\nTraffic: {parameters.Traffic}");
-        editor.WriteMessage($"\nStall width W: optimized per row ({AisleWidthTable.MinimumStallWidth(level.Value):0.00}-{AisleWidthTable.MaximumStallWidth(level.Value):0.00} m)");
-        editor.WriteMessage("\nAisle options S (minimum W):");
-
-        foreach (AisleOption option in aisleOptions)
+        if (insUnits is short units && units != 0 && units != 6)
         {
-            editor.WriteMessage($" {option.AisleWidth:0.00} ({option.MinimumStallWidth:0.00})");
+            editor.WriteMessage("\n*** Warning: INSUNITS is not meters. PK_OPT assumes 1 unit = 1 m ***");
         }
 
-        editor.WriteMessage($"\nStall depth: {ParkingParameters.StallDepth:0.00} m");
-        editor.WriteMessage("\nWall offset e: (W - 1.80) / 2 per chosen width");
-        editor.WriteMessage($"\nColumn clearance d: {parameters.ColumnClearance:0.00} m");
-        editor.WriteMessage($"\nParallel stall: {ParkingParameters.ParallelStallLength:0.00} x {parameters.ParallelStallWidth:0.00} m, aisle {parameters.ParallelAisleWidth:0.00} m");
-        editor.WriteMessage($"\nMain axis width: {parameters.MainAxisWidth:0.00} m (+{ParkingParameters.MainAxisWallClearance:0.00} per side along a wall)");
-        editor.WriteMessage($"\nMinimum inner radius: {ParkingParameters.MinimumInnerRadius:0.00} m");
-        editor.WriteMessage("\n===== End Applied Parking Parameters =====");
+        editor.WriteMessage("\n===== PK_OPT =====");
+        editor.WriteMessage($"\nBoundary: {boundary.Vertices.Count} vertices, area {boundary.Area:0.00} m2");
+        editor.WriteMessage($"\nObstacles: {obstacles.Count}   Openings: {openings.Count}   Directions: {angles.Count}");
 
-        editor.WriteMessage("\n===== Row Layout (stage 2b) =====");
         System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
-        RowLayoutResult? best = null;
+        ParkingLayoutResult result;
 
-        foreach (double angle in angles)
+        try
         {
-            RowLayoutResult result = RowLayoutEngine.Run(boundary, level.Value, traffic.Value, angle);
-            editor.WriteMessage($"\nAngle {angle * 180.0 / Math.PI:0.00} deg -> {result.StallCount} stalls");
-
-            if (best is null || result.StallCount > best.StallCount)
-            {
-                best = result;
-            }
+            result = CombinedLayoutEngine.Run(
+                new ParkingInput(boundary, obstacles, openings, level.Value, angles),
+                line => editor.WriteMessage("\n" + line));
         }
-
-        watch.Stop();
-
-        if (best is null || best.StallCount == 0)
+        catch (System.Exception exception)
         {
-            editor.WriteMessage("\nNo stall row fits inside the boundary.");
-            editor.WriteMessage("\n===== End Row Layout =====\n");
+            editor.WriteMessage($"\nPK_OPT error: {exception.Message}");
             return;
         }
 
-        Draw(document, best);
+        watch.Stop();
+        Draw(document, result, level.Value, bounds);
 
-        editor.WriteMessage($"\nBest angle: {best.Angle * 180.0 / Math.PI:0.00} deg");
-        editor.WriteMessage($"\nStalls: {best.StallCount}");
-        editor.WriteMessage($"\nAisles: {best.Aisles.Count}");
-        editor.WriteMessage("\nRows (W / S -> stalls):");
+        editor.WriteMessage("\n===== Result =====");
+        editor.WriteMessage($"\nTraffic: {result.Traffic}");
+        editor.WriteMessage($"\nAngle: {ParkingLayoutEngine.Degrees(result.Angle):0.00} deg");
+        editor.WriteMessage($"\nConnected stalls: {result.StallCount} (perpendicular {result.Stalls.Count}, parallel {result.ParallelStalls.Count})");
+        editor.WriteMessage($"\nCross aisles: {result.CrossAisles}");
+        editor.WriteMessage($"\nOpenings connected: {result.ConnectedOpenings}/{result.Openings.Count}");
 
-        int rowNumber = 1;
-
-        foreach (RowInfo row in best.Rows)
+        foreach (IGrouping<double, LayoutRect> group in result.Stalls
+                     .GroupBy(s => Math.Round(Vec2.Distance(s.A, s.B), 2))
+                     .OrderBy(g => g.Key))
         {
-            editor.WriteMessage($"\n  Row {rowNumber++}: W={row.StallWidth:0.00} S={row.AisleWidth:0.00} -> {row.StallCount}");
+            editor.WriteMessage($"\n  W={group.Key:0.00}: {group.Count()} stalls");
+        }
+
+        if (result.UnconnectedStalls > 0)
+        {
+            editor.WriteMessage($"\n  {result.UnconnectedStalls} stalls were outside the network and were dropped");
+        }
+
+        if (result.ConnectedOpenings < result.Openings.Count)
+        {
+            editor.WriteMessage($"\n*** WARNING: {result.Openings.Count - result.ConnectedOpenings} opening(s) NOT connected to the aisle network ***");
         }
 
         editor.WriteMessage($"\nTime: {watch.Elapsed.TotalSeconds:0.00} s");
-        editor.WriteMessage($"\nLayers: {StallLayer}, {AisleLayer}");
-        editor.WriteMessage("\nNote: aisles are not yet connected to each other or to openings (stage 3).");
-        editor.WriteMessage("\n===== End Row Layout =====\n");
+        editor.WriteMessage("\n===== End PK_OPT =====\n");
     }
 
-    private static void Draw(Document document, RowLayoutResult layout)
+    // ------------------------------------------------------------------ drawing
+
+    private static void Draw(Document document, ParkingLayoutResult result, ServiceLevel level, BoundingBox bounds)
     {
         Database database = document.Database;
 
@@ -149,21 +164,173 @@ public sealed class ParkingCommands
         using Transaction transaction = database.TransactionManager.StartTransaction();
 
         EnsureLayer(transaction, database, StallLayer, 3);
+        EnsureLayer(transaction, database, ParallelLayer, 4);
+        EnsureLayer(transaction, database, TaperLayer, 8);
         EnsureLayer(transaction, database, AisleLayer, 9);
+        EnsureLayer(transaction, database, InfoLayer, 2);
 
         BlockTableRecord space = (BlockTableRecord)transaction.GetObject(database.CurrentSpaceId, OpenMode.ForWrite);
 
-        foreach (LayoutRect rect in layout.Aisles)
+        AisleOutlineDrawer.Draw(transaction, space, result.Aisles, AisleLayer);
+
+        foreach (LayoutRect rect in result.Stalls)
         {
-            AddRectangle(transaction, space, rect, AisleLayer);
+            AddPolygon(transaction, space, rect.Corners, StallLayer);
         }
 
-        foreach (LayoutRect rect in layout.Stalls)
+        foreach (LayoutRect rect in result.ParallelStalls)
         {
-            AddRectangle(transaction, space, rect, StallLayer);
+            AddPolygon(transaction, space, rect.Corners, ParallelLayer);
         }
+
+        foreach (IReadOnlyList<Vec2> taper in result.Tapers)
+        {
+            AddPolygon(transaction, space, taper, TaperLayer);
+        }
+
+        string levelText = level switch
+        {
+            ServiceLevel.Level1 => "L1",
+            ServiceLevel.Level2 => "L2",
+            _ => "L3"
+        };
+
+        DBText text = new DBText
+        {
+            Position = new Point3d(bounds.MinX, bounds.MaxY + 2.0, 0.0),
+            Height = 1.5,
+            Layer = InfoLayer,
+            TextString = $"PK_OPT: {result.StallCount} stalls (perp {result.Stalls.Count}, parallel {result.ParallelStalls.Count})  {levelText}  "
+                + $"{(result.Traffic == TrafficMode.TwoWay ? "two-way" : "one-way")}  openings {result.ConnectedOpenings}/{result.Openings.Count}"
+        };
+        space.AppendEntity(text);
+        transaction.AddNewlyCreatedDBObject(text, true);
 
         transaction.Commit();
+    }
+
+    /// <summary>Union of all aisle rectangles as one outline (REGION union); rectangles if the union fails.</summary>
+    private static void DrawAisleOutline(Transaction transaction, BlockTableRecord space, IReadOnlyList<LayoutRect> aisles)
+    {
+        if (aisles.Count == 0)
+        {
+            return;
+        }
+
+        DBObjectCollection curves = new DBObjectCollection();
+
+        foreach (LayoutRect rect in aisles)
+        {
+            curves.Add(MakePolyline(rect.Corners));
+        }
+
+        List<Entity> output = new List<Entity>();
+
+        try
+        {
+            DBObjectCollection regions = Region.CreateFromCurves(curves);
+            Region? union = null;
+
+            foreach (DBObject obj in regions)
+            {
+                if (obj is not Region region)
+                {
+                    obj.Dispose();
+                    continue;
+                }
+
+                if (union is null)
+                {
+                    union = region;
+                }
+                else
+                {
+                    union.BooleanOperation(BooleanOperationType.BoolUnite, region);
+                    region.Dispose();
+                }
+            }
+
+            if (union is not null)
+            {
+                ExplodeRegion(union, output, 0);
+                union.Dispose();
+            }
+        }
+        catch (Autodesk.AutoCAD.Runtime.Exception)
+        {
+            foreach (Entity e in output)
+            {
+                e.Dispose();
+            }
+
+            output.Clear();
+        }
+
+        if (output.Count == 0)
+        {
+            foreach (LayoutRect rect in aisles)
+            {
+                AddPolygon(transaction, space, rect.Corners, AisleLayer);
+            }
+        }
+        else
+        {
+            foreach (Entity e in output)
+            {
+                e.Layer = AisleLayer;
+                space.AppendEntity(e);
+                transaction.AddNewlyCreatedDBObject(e, true);
+            }
+        }
+
+        foreach (DBObject curve in curves)
+        {
+            curve.Dispose();
+        }
+    }
+
+    private static void ExplodeRegion(Region region, List<Entity> output, int depth)
+    {
+        DBObjectCollection parts = new DBObjectCollection();
+        region.Explode(parts);
+
+        foreach (DBObject part in parts)
+        {
+            if (part is Region sub && depth < 4)
+            {
+                ExplodeRegion(sub, output, depth + 1);
+                sub.Dispose();
+            }
+            else if (part is Entity entity)
+            {
+                output.Add(entity);
+            }
+            else
+            {
+                part.Dispose();
+            }
+        }
+    }
+
+    private static Polyline MakePolyline(IReadOnlyList<Vec2> points)
+    {
+        Polyline polyline = new Polyline(points.Count);
+
+        for (int i = 0; i < points.Count; i++)
+        {
+            polyline.AddVertexAt(i, new Point2d(points[i].X, points[i].Y), 0.0, 0.0, 0.0);
+        }
+
+        polyline.Closed = true;
+        return polyline;
+    }
+
+    private static void AddPolygon(Transaction transaction, BlockTableRecord space, IReadOnlyList<Vec2> points, string layer)
+    {
+        Polyline polyline = MakePolyline(points);
+        polyline.Layer = layer;
+        space.AppendEntity(polyline);
+        transaction.AddNewlyCreatedDBObject(polyline, true);
     }
 
     private static void EnsureLayer(Transaction transaction, Database database, string name, short colorIndex)
@@ -187,23 +354,205 @@ public sealed class ParkingCommands
         transaction.AddNewlyCreatedDBObject(layer, true);
     }
 
-    private static void AddRectangle(Transaction transaction, BlockTableRecord space, LayoutRect rect, string layer)
-    {
-        Polyline polyline = new Polyline(4);
-        int index = 0;
+    // ------------------------------------------------------------------ openings
 
-        foreach (Vec2 corner in rect.Corners)
+    private static List<Opening>? PromptOpenings(Document document, Polygon2 boundary)
+    {
+        Editor editor = document.Editor;
+
+        PromptIntegerOptions countOptions = new PromptIntegerOptions("\nNumber of openings")
         {
-            polyline.AddVertexAt(index++, new Point2d(corner.X, corner.Y), 0.0, 0.0, 0.0);
+            AllowNone = true,
+            AllowZero = false,
+            AllowNegative = false,
+            DefaultValue = 1,
+            UseDefaultValue = true
+        };
+
+        PromptIntegerResult countResult = editor.GetInteger(countOptions);
+
+        if (countResult.Status != PromptStatus.OK)
+        {
+            return null;
         }
 
-        polyline.Closed = true;
-        polyline.Layer = layer;
-        space.AppendEntity(polyline);
-        transaction.AddNewlyCreatedDBObject(polyline, true);
+        int total = countResult.Value;
+        int twoWay;
+        int entrances;
+
+        if (total == 1)
+        {
+            twoWay = 1;
+            entrances = 0;
+        }
+        else
+        {
+            int? value = AskCount(editor, $"\nHow many two-way openings (0-{total})", 0, total, 0);
+
+            if (value is null)
+            {
+                return null;
+            }
+
+            twoWay = value.Value;
+
+            if (twoWay == total)
+            {
+                entrances = 0;
+            }
+            else
+            {
+                while (true)
+                {
+                    int? e = AskCount(editor, $"\nHow many entrances only (0-{total - twoWay})", 0, total - twoWay, null);
+
+                    if (e is null)
+                    {
+                        return null;
+                    }
+
+                    if (twoWay == 0 && (e.Value == 0 || e.Value == total))
+                    {
+                        editor.WriteMessage("\nWithout a two-way opening at least one entrance and one exit are required.");
+                        continue;
+                    }
+
+                    entrances = e.Value;
+                    break;
+                }
+            }
+        }
+
+        int exits = total - twoWay - entrances;
+        editor.WriteMessage($"\n  two-way {twoWay}, entrances {entrances}, exits {exits}");
+        editor.WriteMessage(twoWay > 0
+            ? "\nTraffic: TWO-WAY (aisles >= 5.80, connected network)"
+            : "\nTraffic: ONE-WAY (main axis >= 3.50, network must form loops - no dead ends)");
+
+        List<Opening> openings = new List<Opening>();
+
+        foreach ((OpeningKind kind, int count) in new[] { (OpeningKind.TwoWay, twoWay), (OpeningKind.Entrance, entrances), (OpeningKind.Exit, exits) })
+        {
+            for (int i = 1; i <= count; i++)
+            {
+                Opening? opening = PickOpening(document, boundary, kind, i);
+
+                if (opening is null)
+                {
+                    return null;
+                }
+
+                openings.Add(opening);
+            }
+        }
+
+        return openings;
     }
 
-    private static Polygon2? SelectBoundary(Document document)
+    private static int? AskCount(Editor editor, string message, int minimum, int maximum, int? defaultValue)
+    {
+        PromptIntegerOptions options = new PromptIntegerOptions(message)
+        {
+            AllowNone = defaultValue is not null,
+            AllowNegative = false,
+            AllowZero = true,
+            LowerLimit = minimum,
+            UpperLimit = maximum
+        };
+
+        if (defaultValue is not null)
+        {
+            options.DefaultValue = defaultValue.Value;
+            options.UseDefaultValue = true;
+        }
+
+        PromptIntegerResult result = editor.GetInteger(options);
+        return result.Status == PromptStatus.OK ? result.Value : null;
+    }
+
+    private static Opening? PickOpening(Document document, Polygon2 boundary, OpeningKind kind, int index)
+    {
+        Editor editor = document.Editor;
+        (string layer, short color, string text) = kind switch
+        {
+            OpeningKind.Entrance => ("PK_ENTRY", (short)3, "entrance"),
+            OpeningKind.Exit => ("PK_EXIT", (short)1, "exit"),
+            _ => ("PK_ACCESS", (short)2, "two-way opening")
+        };
+
+        double radius = ParkingParameters.OpeningDiameter / 2.0;
+        double viewSize = Convert.ToDouble(Application.GetSystemVariable("VIEWSIZE"));
+        double snapDistance = Math.Max(2.0 * ParkingParameters.OpeningDiameter, viewSize / 12.0);
+        Vec2 first = boundary.Vertices[0];
+        Point3d start = new Point3d(first.X, first.Y, 0.0);
+
+        while (true)
+        {
+            OpeningJig jig = new OpeningJig(boundary, radius, snapDistance, color, $"\nPlace {text} {index} on the boundary (OSNAP active): ", start);
+            PromptResult result = editor.Drag(jig);
+
+            if (result.Status != PromptStatus.OK)
+            {
+                return null;
+            }
+
+            if (!jig.OnBoundary)
+            {
+                editor.WriteMessage("\nNot on the boundary polygon - try again.");
+                start = jig.Center;
+                continue;
+            }
+
+            Vec2 center = new Vec2(jig.Center.X, jig.Center.Y);
+            (Vec2 point, int edge, _) = boundary.ClosestPoint(center);
+            Vec2 normal = boundary.InwardNormal(edge, point);
+
+            using (DocumentLock documentLock = document.LockDocument())
+            using (Transaction transaction = document.Database.TransactionManager.StartTransaction())
+            {
+                EnsureLayer(transaction, document.Database, layer, color);
+                BlockTableRecord space = (BlockTableRecord)transaction.GetObject(document.Database.CurrentSpaceId, OpenMode.ForWrite);
+                Circle circle = new Circle(new Point3d(point.X, point.Y, 0.0), Vector3d.ZAxis, radius) { Layer = layer };
+                space.AppendEntity(circle);
+                transaction.AddNewlyCreatedDBObject(circle, true);
+                transaction.Commit();
+            }
+
+            return new Opening(kind, point, normal);
+        }
+    }
+
+    // ------------------------------------------------------------------ prompts
+
+    private static (bool Ok, string? Layer) PickLayer(Document document, string message)
+    {
+        Editor editor = document.Editor;
+        PromptEntityOptions options = new PromptEntityOptions(message)
+        {
+            AllowNone = true
+        };
+
+        PromptEntityResult result = editor.GetEntity(options);
+
+        if (result.Status == PromptStatus.None)
+        {
+            return (true, null);
+        }
+
+        if (result.Status != PromptStatus.OK)
+        {
+            return (false, null);
+        }
+
+        using Transaction transaction = document.Database.TransactionManager.StartTransaction();
+        Entity entity = (Entity)transaction.GetObject(result.ObjectId, OpenMode.ForRead);
+        string layer = entity.Layer;
+        transaction.Commit();
+        editor.WriteMessage($"  -> layer: {layer}");
+        return (true, layer);
+    }
+
+    private static (Polygon2 Polygon, ObjectId Id)? SelectBoundary(Document document)
     {
         Editor editor = document.Editor;
         PromptEntityOptions options = new PromptEntityOptions("\nSelect the parking boundary polyline (open or closed): ");
@@ -255,7 +604,7 @@ public sealed class ParkingCommands
 
             try
             {
-                return new Polygon2(vertices);
+                return (new Polygon2(vertices), result.ObjectId);
             }
             catch (ArgumentException exception)
             {
@@ -264,10 +613,6 @@ public sealed class ParkingCommands
         }
     }
 
-    /// <summary>
-    /// Checks for arc segments. On an open polyline the bulge of the
-    /// last vertex has no segment and is ignored.
-    /// </summary>
     private static bool HasArcSegments(Polyline polyline)
     {
         int segmentCount = polyline.Closed ? polyline.NumberOfVertices : polyline.NumberOfVertices - 1;
@@ -306,28 +651,6 @@ public sealed class ParkingCommands
         };
     }
 
-    private static TrafficMode? PromptTrafficMode(Editor editor)
-    {
-        PromptKeywordOptions options = new PromptKeywordOptions("\nTraffic [OneWay/TwoWay]", "OneWay TwoWay")
-        {
-            AllowNone = true
-        };
-        options.Keywords.Default = "TwoWay";
-
-        PromptResult result = editor.GetKeywords(options);
-
-        if (result.Status != PromptStatus.OK)
-        {
-            return null;
-        }
-
-        return result.StringResult == "OneWay" ? TrafficMode.OneWay : TrafficMode.TwoWay;
-    }
-
-    /// <summary>
-    /// Auto: dominant edge directions and their perpendiculars.
-    /// Manual: two picked points (WCS), independent of ANGBASE/ANGDIR.
-    /// </summary>
     private static IReadOnlyList<double>? PromptRowDirection(Editor editor, Polygon2 boundary)
     {
         PromptKeywordOptions options = new PromptKeywordOptions("\nRow direction [Auto/Manual]", "Auto Manual")
