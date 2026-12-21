@@ -6,8 +6,8 @@ namespace ParkingOptimizer.Tests;
 
 public class RowLayoutEngineTests
 {
-    private static readonly ParkingParameters Level1TwoWay =
-        ParkingParameters.Create(ServiceLevel.Level1, 2.40, TrafficMode.TwoWay);
+    private const ServiceLevel Level = ServiceLevel.Level1;
+    private const TrafficMode Traffic = TrafficMode.TwoWay;
 
     private static Polygon2 Rectangle(double width, double height, double angle)
     {
@@ -17,21 +17,67 @@ public class RowLayoutEngineTests
     }
 
     [Fact]
-    public void DoubleRowModuleFitsExactly()
+    public void WideModuleUsesWidestStallWithSameCount()
     {
-        // 16.20 = 5.00 + 6.20 + 5.00 ; (50 - 2 x 0.30) / 2.40 = 20.58 -> 20 per row
-        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(50.0, 16.2, 0.0), Level1TwoWay, 0.0);
+        // 16.20 = 5.00 + 6.20 + 5.00 -> aisle 6.20 (Wmin 2.40):
+        // (50 - 2 x 0.30) / 2.40 = 20.58 -> 20 per row.
+        // 2.45: (50 - 2 x 0.325) / 2.45 = 20.14 -> still 20  -> rows use 2.45.
+        // 2.50: (50 - 2 x 0.35) / 2.50 = 19.72 -> 19         -> rejected.
+        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(50.0, 16.2, 0.0), Level, Traffic, 0.0);
 
         Assert.Equal(40, result.StallCount);
         Assert.Single(result.Aisles);
+        Assert.Equal(2, result.Rows.Count);
+        Assert.All(result.Rows, row =>
+        {
+            Assert.Equal(2.45, row.StallWidth, 9);
+            Assert.Equal(6.20, row.AisleWidth, 9);
+            Assert.Equal(20, row.StallCount);
+        });
+    }
+
+    [Fact]
+    public void NarrowDepthSelectsNarrowerAisle()
+    {
+        // 15.80 fits only aisle 5.80 (Wmin 2.50): 19 per row.
+        // 2.55 keeps 19 (19.31), 2.60 gives 18 (18.92) -> rows use 2.55.
+        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(50.0, 15.8, 0.0), Level, Traffic, 0.0);
+
+        Assert.Equal(38, result.StallCount);
+        Assert.All(result.Rows, row =>
+        {
+            Assert.Equal(2.55, row.StallWidth, 9);
+            Assert.Equal(5.80, row.AisleWidth, 9);
+        });
+    }
+
+    [Fact]
+    public void DrawnStallWidthMatchesRowWidth()
+    {
+        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(50.0, 15.8, 0.0), Level, Traffic, 0.0);
+
+        Assert.All(result.Stalls, s => Assert.Equal(2.55, Vec2.Distance(s.A, s.B), 6));
+    }
+
+    [Fact]
+    public void RowsNeverNeedWiderAisleThanProvided()
+    {
+        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(73.0, 47.0, 0.0), Level, Traffic, 0.0);
+
+        Assert.True(result.StallCount > 0);
+        Assert.All(result.Rows, row =>
+        {
+            double required = Math.Max(ParkingParameters.TwoWayMinimumAisleWidth, AisleWidthTable.AisleWidthFor(Level, row.StallWidth));
+            Assert.True(required <= row.AisleWidth + 1e-9);
+        });
+        Assert.Equal(result.StallCount, result.Rows.Sum(r => r.StallCount));
     }
 
     [Fact]
     public void RotatedBoundaryWithMatchingAngleGivesSameCount()
     {
         double angle = 30.0 * Math.PI / 180.0;
-
-        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(50.0, 16.2, angle), Level1TwoWay, angle);
+        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(50.0, 16.2, angle), Level, Traffic, angle);
 
         Assert.Equal(40, result.StallCount);
     }
@@ -39,16 +85,17 @@ public class RowLayoutEngineTests
     [Fact]
     public void TooNarrowBoundaryHasNoStalls()
     {
-        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(50.0, 10.0, 0.0), Level1TwoWay, 0.0);
+        RowLayoutResult result = RowLayoutEngine.Run(Rectangle(50.0, 10.0, 0.0), Level, Traffic, 0.0);
 
         Assert.Equal(0, result.StallCount);
+        Assert.Empty(result.Rows);
     }
 
     [Fact]
     public void StallsLieInsideTheBoundary()
     {
         Polygon2 boundary = Rectangle(40.0, 30.0, 0.0);
-        RowLayoutResult result = RowLayoutEngine.Run(boundary, Level1TwoWay, 0.0);
+        RowLayoutResult result = RowLayoutEngine.Run(boundary, Level, Traffic, 0.0);
         BoundingBox b = boundary.Bounds;
 
         Assert.True(result.StallCount > 0);

@@ -54,6 +54,9 @@ public sealed record ParkingParameters
     /// <summary>Main (cross) axis width.</summary>
     public required double MainAxisWidth { get; init; }
 
+    /// <summary>Wall / column offset e = (W - 1.80) / 2 (Sec. 9.1).</summary>
+    public static double WallOffsetFor(double stallWidth) => (stallWidth - VehicleWidth) / 2.0;
+
     public static ParkingParameters Create(ServiceLevel level, double stallWidth, TrafficMode traffic)
     {
         double tableAisle = AisleWidthTable.AisleWidthFor(level, stallWidth);
@@ -66,7 +69,7 @@ public sealed record ParkingParameters
             Traffic = traffic,
             StallWidth = stallWidth,
             AisleWidth = twoWay ? Math.Max(TwoWayMinimumAisleWidth, tableAisle) : tableAisle,
-            WallOffset = (stallWidth - VehicleWidth) / 2.0,
+            WallOffset = WallOffsetFor(stallWidth),
             ColumnClearance = level switch
             {
                 ServiceLevel.Level1 => 0.50,

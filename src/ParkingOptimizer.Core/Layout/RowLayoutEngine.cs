@@ -4,31 +4,45 @@ using ParkingOptimizer.Core.Standards;
 namespace ParkingOptimizer.Core.Layout;
 
 /// <summary>
-/// Stage 2a row engine (port of the PKMAX bands + DP, perpendicular
-/// stalls only, no obstacles, no connectivity).
+/// Stage 2b row engine: perpendicular stall rows with optimized stall
+/// and aisle widths (no obstacles, no connectivity yet).
 ///
 /// In the local frame rows run along x. A perpendicular stall row is
 /// 5.00 deep: a 1.20 rear strip (no wall offset, Sec. 9.2) and a 3.80
 /// near strip that keeps e = (W - 1.80) / 2 from side walls (Sec. 9.1).
-/// The aisle of width S lies on the near side.
+/// The aisle lies on the near side.
+///
+/// Width optimization (Table 3, parking calculator):
+///   - every aisle option (S, Wmin) from <see cref="AisleOptions"/> is a
+///     separate module family; the DP chooses the aisle per module;
+///   - stall counts use Wmin, which gives the most stalls on any
+///     length: n = floor((L - 2e) / W), identical to the calculator
+///     formula floor(2 + (L - 2(W + e)) / W);
+///   - on equal stall counts the DP prefers wider aisles;
+///   - after the DP every row is widened to the widest table width that
+///     keeps its stall count. A wider stall never needs a wider aisle.
 ///
 /// Module types (bottom to top):
 ///   1  stalls | aisle | stalls
 ///   2  stalls | aisle
 ///   3  aisle  | stalls
-/// A dynamic programme over the y-grid picks the module sequence with
-/// the maximum number of stalls.
 /// </summary>
 public static class RowLayoutEngine
 {
     public const double DefaultStep = 0.1;
 
     private const double CountTolerance = 1e-6;
+    private const double WidthTolerance = 1e-9;
+    private const long TieScale = 1_000_000;
 
-    public static RowLayoutResult Run(Polygon2 worldBoundary, ParkingParameters parameters, double angle, double step = DefaultStep)
+    public static RowLayoutResult Run(
+        Polygon2 worldBoundary,
+        ServiceLevel level,
+        TrafficMode traffic,
+        double angle,
+        double step = DefaultStep)
     {
         ArgumentNullException.ThrowIfNull(worldBoundary);
-        ArgumentNullException.ThrowIfNull(parameters);
 
         LocalFrame frame = new LocalFrame(worldBoundary.Vertices[0], angle);
         Polygon2 local = new Polygon2(worldBoundary.Vertices.Select(frame.ToLocal));
@@ -37,71 +51,94 @@ public static class RowLayoutEngine
         int n12 = field.StepsFor(ParkingParameters.RearStrip);
         int nD = field.StepsFor(ParkingParameters.StallDepth);
         int nNear = nD - n12;
-        int nS = field.StepsFor(parameters.AisleWidth);
         int k = field.K;
 
-        IReadOnlyList<Interval>[] rear = field.FreeForAll(n12);
-        IReadOnlyList<Interval>[] near = field.FreeForAll(nNear);
-        IReadOnlyList<Interval>[] aisle = field.FreeForAll(nS);
+        RowContext context = new RowContext(field, field.FreeForAll(n12), field.FreeForAll(nNear), n12, nD, nNear);
+        double[] tableWidths = AisleWidthTable.Rows(level).Select(r => r.StallWidth).ToArray();
+        Dictionary<int, IReadOnlyList<Interval>[]> aisleStrips = new Dictionary<int, IReadOnlyList<Interval>[]>();
+        List<Lane> lanes = new List<Lane>();
 
-        Context context = new Context(field, parameters, rear, near, aisle, n12, nD, nNear, nS);
-
-        int[] countAbove = new int[k + 1];
-        int[] countBelow = new int[k + 1];
-
-        for (int i = 0; i <= k; i++)
+        foreach (AisleOption option in AisleOptions.Create(level, traffic))
         {
-            countAbove[i] = CountStalls(context.RowWithAisleAbove(i), parameters.StallWidth);
-            countBelow[i] = CountStalls(context.RowWithAisleBelow(i), parameters.StallWidth);
+            int nS = field.StepsFor(option.AisleWidth);
+
+            if (!aisleStrips.TryGetValue(nS, out IReadOnlyList<Interval>[]? strip))
+            {
+                strip = field.FreeForAll(nS);
+                aisleStrips[nS] = strip;
+            }
+
+            Lane lane = new Lane(option, nS, strip, new int[k + 1], new int[k + 1]);
+            double w = option.MinimumStallWidth;
+
+            for (int i = 0; i <= k; i++)
+            {
+                lane.CountAbove[i] = CountStalls(context.RowWithAisleAbove(i, lane, w), w);
+                lane.CountBelow[i] = CountStalls(context.RowWithAisleBelow(i, lane, w), w);
+            }
+
+            lanes.Add(lane);
         }
 
-        (int Id, int Height)[] types =
-        [
-            (1, 2 * nD + nS),
-            (2, nD + nS),
-            (3, nS + nD)
-        ];
-
-        int[] best = new int[k + 2];
-        int[] choice = new int[k + 2];
+        // Score = stalls * TieScale + aisle steps: the most stalls first;
+        // on equal stalls the wider aisles (better manoeuvring) win.
+        long[] best = new long[k + 2];
+        int[] choiceType = new int[k + 2];
+        int[] choiceLane = new int[k + 2];
 
         for (int i = k; i >= 0; i--)
         {
             best[i] = best[i + 1];
-            choice[i] = 0;
+            choiceType[i] = 0;
 
-            foreach ((int id, int height) in types)
+            for (int a = 0; a < lanes.Count; a++)
             {
-                int rest = i + height <= k + 1 ? best[i + height] : 0;
-                int value = ModuleCount(id, i, countAbove, countBelow, nD, nS, k) + rest;
+                Lane lane = lanes[a];
 
-                if (value > best[i])
+                for (int type = 1; type <= 3; type++)
                 {
-                    best[i] = value;
-                    choice[i] = id;
+                    int count = ModuleCount(type, i, lane, nD, k);
+
+                    if (count == 0)
+                    {
+                        continue;
+                    }
+
+                    int height = Height(type, nD, lane.NS);
+                    long rest = i + height <= k + 1 ? best[i + height] : 0;
+                    long value = count * TieScale + lane.NS + rest;
+
+                    if (value > best[i])
+                    {
+                        best[i] = value;
+                        choiceType[i] = type;
+                        choiceLane[i] = a;
+                    }
                 }
             }
         }
 
         List<LayoutRect> stalls = new List<LayoutRect>();
         List<LayoutRect> aisles = new List<LayoutRect>();
+        List<RowInfo> rows = new List<RowInfo>();
         int index = 0;
 
         while (index <= k)
         {
-            int id = choice[index];
+            int type = choiceType[index];
 
-            if (id == 0)
+            if (type == 0)
             {
                 index++;
                 continue;
             }
 
-            BuildModule(context, frame, id, index, stalls, aisles);
-            index += types.First(t => t.Id == id).Height;
+            Lane lane = lanes[choiceLane[index]];
+            BuildModule(context, frame, lane, tableWidths, type, index, stalls, aisles, rows);
+            index += Height(type, nD, lane.NS);
         }
 
-        return new RowLayoutResult(angle, stalls.Count, stalls, aisles);
+        return new RowLayoutResult(angle, stalls.Count, stalls, aisles, rows);
     }
 
     /// <summary>
@@ -169,15 +206,17 @@ public static class RowLayoutEngine
         return result;
     }
 
-    private static int ModuleCount(int id, int i, int[] above, int[] below, int nD, int nS, int k)
+    private static int Height(int type, int nD, int nS) => type == 1 ? 2 * nD + nS : nD + nS;
+
+    private static int ModuleCount(int type, int i, Lane lane, int nD, int k)
     {
         int At(int[] values, int index) => index >= 0 && index <= k ? values[index] : 0;
 
-        return id switch
+        return type switch
         {
-            1 => At(above, i) + At(below, i + nD + nS),
-            2 => At(above, i),
-            3 => At(below, i + nS),
+            1 => At(lane.CountAbove, i) + At(lane.CountBelow, i + nD + lane.NS),
+            2 => At(lane.CountAbove, i),
+            3 => At(lane.CountBelow, i + lane.NS),
             _ => 0
         };
     }
@@ -194,28 +233,37 @@ public static class RowLayoutEngine
         return count;
     }
 
-    private static void BuildModule(Context c, LocalFrame frame, int id, int i, List<LayoutRect> stalls, List<LayoutRect> aisles)
+    private static void BuildModule(
+        RowContext c,
+        LocalFrame frame,
+        Lane lane,
+        double[] tableWidths,
+        int type,
+        int i,
+        List<LayoutRect> stalls,
+        List<LayoutRect> aisles,
+        List<RowInfo> rows)
     {
         List<Interval> aisleSpans = new List<Interval>();
-        int aisleIndex = id == 3 ? i : i + c.ND;
+        int aisleIndex = type == 3 ? i : i + c.ND;
 
-        if (id is 1 or 2)
+        if (type is 1 or 2)
         {
-            aisleSpans.AddRange(AddRow(c, frame, c.RowWithAisleAbove(i), i, stalls));
+            aisleSpans.AddRange(AddRow(c, frame, lane, tableWidths, i, aisleAbove: true, stalls, rows));
         }
 
-        if (id == 1)
+        if (type == 1)
         {
-            aisleSpans.AddRange(AddRow(c, frame, c.RowWithAisleBelow(i + c.ND + c.NS), i + c.ND + c.NS, stalls));
+            aisleSpans.AddRange(AddRow(c, frame, lane, tableWidths, i + c.ND + lane.NS, aisleAbove: false, stalls, rows));
         }
 
-        if (id == 3)
+        if (type == 3)
         {
-            aisleSpans.AddRange(AddRow(c, frame, c.RowWithAisleBelow(i + c.NS), i + c.NS, stalls));
+            aisleSpans.AddRange(AddRow(c, frame, lane, tableWidths, i + lane.NS, aisleAbove: false, stalls, rows));
         }
 
         double y0 = c.Field.Y(aisleIndex);
-        double y1 = c.Field.Y(aisleIndex + c.NS);
+        double y1 = c.Field.Y(aisleIndex + lane.NS);
 
         foreach (Interval span in Merge(aisleSpans))
         {
@@ -223,29 +271,73 @@ public static class RowLayoutEngine
         }
     }
 
-    private static IEnumerable<Interval> AddRow(Context c, LocalFrame frame, IReadOnlyList<Interval> free, int rowIndex, List<LayoutRect> stalls)
+    /// <summary>
+    /// Places one row. The stall count is fixed by the narrowest
+    /// admissible width; the row then takes the widest table width
+    /// that keeps that count.
+    /// </summary>
+    private static List<Interval> AddRow(
+        RowContext c,
+        LocalFrame frame,
+        Lane lane,
+        double[] tableWidths,
+        int rowIndex,
+        bool aisleAbove,
+        List<LayoutRect> stalls,
+        List<RowInfo> rows)
     {
+        IReadOnlyList<Interval> Free(double w) => aisleAbove
+            ? c.RowWithAisleAbove(rowIndex, lane, w)
+            : c.RowWithAisleBelow(rowIndex, lane, w);
+
+        List<Interval> spans = new List<Interval>();
+        double minimum = lane.Option.MinimumStallWidth;
+        int target = CountStalls(Free(minimum), minimum);
+
+        if (target == 0)
+        {
+            return spans;
+        }
+
+        double width = minimum;
+
+        foreach (double candidate in tableWidths)
+        {
+            if (candidate <= minimum + WidthTolerance)
+            {
+                continue;
+            }
+
+            if (CountStalls(Free(candidate), candidate) < target)
+            {
+                break;
+            }
+
+            width = candidate;
+        }
+
         double y0 = c.Field.Y(rowIndex);
         double y1 = c.Field.Y(rowIndex + c.ND);
-        double w = c.Parameters.StallWidth;
-        List<Interval> spans = new List<Interval>();
+        int placed = 0;
 
-        foreach (Interval interval in free)
+        foreach (Interval interval in Free(width))
         {
-            int n = (int)Math.Floor(interval.Length / w + CountTolerance);
+            int n = (int)Math.Floor(interval.Length / width + CountTolerance);
 
             for (int j = 0; j < n; j++)
             {
-                double x0 = interval.Low + j * w;
-                stalls.Add(ToWorld(frame, x0, y0, x0 + w, y1));
+                double x0 = interval.Low + j * width;
+                stalls.Add(ToWorld(frame, x0, y0, x0 + width, y1));
             }
 
             if (n > 0)
             {
-                spans.Add(new Interval(interval.Low, interval.Low + n * w));
+                spans.Add(new Interval(interval.Low, interval.Low + n * width));
+                placed += n;
             }
         }
 
+        rows.Add(new RowInfo(width, lane.Option.AisleWidth, placed));
         return spans;
     }
 
@@ -275,30 +367,35 @@ public static class RowLayoutEngine
             frame.ToWorld(new Vec2(x1, y1)),
             frame.ToWorld(new Vec2(x0, y1)));
 
-    private sealed record Context(
+    /// <summary>One aisle option with its strip data and row counts at Wmin.</summary>
+    private sealed record Lane(
+        AisleOption Option,
+        int NS,
+        IReadOnlyList<Interval>[] Aisle,
+        int[] CountAbove,
+        int[] CountBelow);
+
+    private sealed record RowContext(
         StripField Field,
-        ParkingParameters Parameters,
         IReadOnlyList<Interval>[] Rear,
         IReadOnlyList<Interval>[] Near,
-        IReadOnlyList<Interval>[] Aisle,
         int N12,
         int ND,
-        int NNear,
-        int NS)
+        int NNear)
     {
         private IReadOnlyList<Interval> At(IReadOnlyList<Interval>[] values, int index) =>
             index >= 0 && index <= Field.K ? values[index] : Array.Empty<Interval>();
 
         /// <summary>Stall row starting at grid line i, aisle above it.</summary>
-        public IReadOnlyList<Interval> RowWithAisleAbove(int i) =>
+        public IReadOnlyList<Interval> RowWithAisleAbove(int i, Lane lane, double stallWidth) =>
             IntervalSet.Intersect(
-                IntervalSet.Intersect(At(Rear, i), IntervalSet.Shrink(At(Near, i + N12), Parameters.WallOffset)),
-                At(Aisle, i + ND));
+                IntervalSet.Intersect(At(Rear, i), IntervalSet.Shrink(At(Near, i + N12), ParkingParameters.WallOffsetFor(stallWidth))),
+                At(lane.Aisle, i + ND));
 
         /// <summary>Stall row starting at grid line i, aisle below it.</summary>
-        public IReadOnlyList<Interval> RowWithAisleBelow(int i) =>
+        public IReadOnlyList<Interval> RowWithAisleBelow(int i, Lane lane, double stallWidth) =>
             IntervalSet.Intersect(
-                IntervalSet.Intersect(At(Rear, i + NNear), IntervalSet.Shrink(At(Near, i), Parameters.WallOffset)),
-                At(Aisle, i - NS));
+                IntervalSet.Intersect(At(Rear, i + NNear), IntervalSet.Shrink(At(Near, i), ParkingParameters.WallOffsetFor(stallWidth))),
+                At(lane.Aisle, i - lane.NS));
     }
 }

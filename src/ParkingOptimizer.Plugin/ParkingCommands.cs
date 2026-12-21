@@ -10,7 +10,10 @@ using ParkingOptimizer.Core.Standards;
 namespace ParkingOptimizer.Plugin;
 
 /// <summary>
-/// PK_OPT - stage 2a: perpendicular stall rows inside the boundary.
+/// PK_OPT - stage 2b: perpendicular stall rows inside the boundary with
+/// optimized stall and aisle widths. The stall width is not an input:
+/// every aisle option of Table 3 is tested per module and every row
+/// takes the widest stall that keeps its stall count.
 /// Obstacles, openings, cross aisles and connectivity follow in the
 /// next stages.
 ///
@@ -34,7 +37,6 @@ public sealed class ParkingCommands
         }
 
         Editor editor = document.Editor;
-
         Polygon2? boundary = SelectBoundary(document);
 
         if (boundary is null)
@@ -45,13 +47,6 @@ public sealed class ParkingCommands
         ServiceLevel? level = PromptServiceLevel(editor);
 
         if (level is null)
-        {
-            return;
-        }
-
-        double? stallWidth = PromptStallWidth(editor, level.Value);
-
-        if (stallWidth is null)
         {
             return;
         }
@@ -70,7 +65,13 @@ public sealed class ParkingCommands
             return;
         }
 
-        ParkingParameters parameters = ParkingParameters.Create(level.Value, stallWidth.Value, traffic.Value);
+        // General parameters (columns, parallel stalls, main axis) do not
+        // depend on the perpendicular stall width.
+        ParkingParameters parameters = ParkingParameters.Create(
+            level.Value,
+            AisleWidthTable.MinimumStallWidth(level.Value),
+            traffic.Value);
+        IReadOnlyList<AisleOption> aisleOptions = AisleOptions.Create(level.Value, traffic.Value);
         BoundingBox bounds = boundary.Bounds;
 
         editor.WriteMessage("\n===== Parking Boundary =====");
@@ -80,23 +81,29 @@ public sealed class ParkingCommands
         editor.WriteMessage("\n===== Applied Parking Parameters =====");
         editor.WriteMessage($"\nService level: {parameters.Level}");
         editor.WriteMessage($"\nTraffic: {parameters.Traffic}");
-        editor.WriteMessage($"\nStall width W: {parameters.StallWidth:0.00} m");
+        editor.WriteMessage($"\nStall width W: optimized per row ({AisleWidthTable.MinimumStallWidth(level.Value):0.00}-{AisleWidthTable.MaximumStallWidth(level.Value):0.00} m)");
+        editor.WriteMessage("\nAisle options S (minimum W):");
+
+        foreach (AisleOption option in aisleOptions)
+        {
+            editor.WriteMessage($" {option.AisleWidth:0.00} ({option.MinimumStallWidth:0.00})");
+        }
+
         editor.WriteMessage($"\nStall depth: {ParkingParameters.StallDepth:0.00} m");
-        editor.WriteMessage($"\nAisle width S: {parameters.AisleWidth:0.00} m");
-        editor.WriteMessage($"\nWall offset e: {parameters.WallOffset:0.000} m");
+        editor.WriteMessage("\nWall offset e: (W - 1.80) / 2 per chosen width");
         editor.WriteMessage($"\nColumn clearance d: {parameters.ColumnClearance:0.00} m");
         editor.WriteMessage($"\nParallel stall: {ParkingParameters.ParallelStallLength:0.00} x {parameters.ParallelStallWidth:0.00} m, aisle {parameters.ParallelAisleWidth:0.00} m");
         editor.WriteMessage($"\nMain axis width: {parameters.MainAxisWidth:0.00} m (+{ParkingParameters.MainAxisWallClearance:0.00} per side along a wall)");
         editor.WriteMessage($"\nMinimum inner radius: {ParkingParameters.MinimumInnerRadius:0.00} m");
         editor.WriteMessage("\n===== End Applied Parking Parameters =====");
 
-        editor.WriteMessage("\n===== Row Layout (stage 2a) =====");
+        editor.WriteMessage("\n===== Row Layout (stage 2b) =====");
         System.Diagnostics.Stopwatch watch = System.Diagnostics.Stopwatch.StartNew();
         RowLayoutResult? best = null;
 
         foreach (double angle in angles)
         {
-            RowLayoutResult result = RowLayoutEngine.Run(boundary, parameters, angle);
+            RowLayoutResult result = RowLayoutEngine.Run(boundary, level.Value, traffic.Value, angle);
             editor.WriteMessage($"\nAngle {angle * 180.0 / Math.PI:0.00} deg -> {result.StallCount} stalls");
 
             if (best is null || result.StallCount > best.StallCount)
@@ -119,6 +126,15 @@ public sealed class ParkingCommands
         editor.WriteMessage($"\nBest angle: {best.Angle * 180.0 / Math.PI:0.00} deg");
         editor.WriteMessage($"\nStalls: {best.StallCount}");
         editor.WriteMessage($"\nAisles: {best.Aisles.Count}");
+        editor.WriteMessage("\nRows (W / S -> stalls):");
+
+        int rowNumber = 1;
+
+        foreach (RowInfo row in best.Rows)
+        {
+            editor.WriteMessage($"\n  Row {rowNumber++}: W={row.StallWidth:0.00} S={row.AisleWidth:0.00} -> {row.StallCount}");
+        }
+
         editor.WriteMessage($"\nTime: {watch.Elapsed.TotalSeconds:0.00} s");
         editor.WriteMessage($"\nLayers: {StallLayer}, {AisleLayer}");
         editor.WriteMessage("\nNote: aisles are not yet connected to each other or to openings (stage 3).");
@@ -183,7 +199,6 @@ public sealed class ParkingCommands
 
         polyline.Closed = true;
         polyline.Layer = layer;
-
         space.AppendEntity(polyline);
         transaction.AddNewlyCreatedDBObject(polyline, true);
     }
@@ -191,7 +206,6 @@ public sealed class ParkingCommands
     private static Polygon2? SelectBoundary(Document document)
     {
         Editor editor = document.Editor;
-
         PromptEntityOptions options = new PromptEntityOptions("\nSelect the parking boundary polyline (open or closed): ");
         options.SetRejectMessage("\nOnly an LWPOLYLINE is accepted.");
         options.AddAllowedClass(typeof(Polyline), true);
@@ -234,7 +248,6 @@ public sealed class ParkingCommands
             if (!closed && vertices.Count >= 2)
             {
                 double gap = Vec2.Distance(vertices[0], vertices[^1]);
-
                 editor.WriteMessage(gap > 1e-6
                     ? $"\nOpen polyline: closed internally between its endpoints (gap {gap:0.00} m). The drawing is not changed."
                     : "\nOpen polyline with coincident endpoints: treated as closed.");
@@ -293,38 +306,6 @@ public sealed class ParkingCommands
         };
     }
 
-    private static double? PromptStallWidth(Editor editor, ServiceLevel level)
-    {
-        double minimum = AisleWidthTable.MinimumStallWidth(level);
-        double maximum = AisleWidthTable.MaximumStallWidth(level);
-
-        PromptDoubleOptions options = new PromptDoubleOptions($"\nStall width ({minimum:0.00}-{maximum:0.00})")
-        {
-            AllowNegative = false,
-            AllowZero = false,
-            AllowNone = true,
-            DefaultValue = 2.50,
-            UseDefaultValue = true
-        };
-
-        while (true)
-        {
-            PromptDoubleResult result = editor.GetDouble(options);
-
-            if (result.Status != PromptStatus.OK)
-            {
-                return null;
-            }
-
-            if (result.Value >= minimum - 1e-6 && result.Value <= maximum + 1e-6)
-            {
-                return result.Value;
-            }
-
-            editor.WriteMessage("\nOut of range.");
-        }
-    }
-
     private static TrafficMode? PromptTrafficMode(Editor editor)
     {
         PromptKeywordOptions options = new PromptKeywordOptions("\nTraffic [OneWay/TwoWay]", "OneWay TwoWay")
@@ -379,7 +360,6 @@ public sealed class ParkingCommands
             UseBasePoint = true,
             BasePoint = first.Value
         };
-
         PromptPointResult second = editor.GetPoint(secondOptions);
 
         if (second.Status != PromptStatus.OK)
